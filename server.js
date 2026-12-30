@@ -4,8 +4,8 @@ const crypto = require('crypto');
 const { WebSocketServer } = require('ws');
 
 const PORT = process.env.PORT || 8080;
-// Пароль задаётся только в настройках Render (Environment → ADMIN_PASSWORD), не в коде
-const ADMIN_PASSWORD = process.env.ADMIN_PASSWORD || '';
+// Здесь только отпечаток (SHA-256) кода админки, самого кода в файле нет
+const ADMIN_HASH = Buffer.from('53b04218fca159850f5254d0e58ee2056cdec3c7a5d07bc203719aa0549e2471', 'hex');
 const BANS_FILE = 'bans.json';
 const bans = new Set((process.env.BANNED_IDS || '').split(',').map(s => s.trim()).filter(Boolean));
 try { JSON.parse(fs.readFileSync(BANS_FILE, 'utf8')).forEach(id => bans.add(id)); } catch {}
@@ -22,6 +22,9 @@ const LIMITS = {
   rideSpeed: 40,
   speedStrikes: 3,    // плохих 2-секундных отрезков подряд
   blockTime: 300000,  // на сколько не пускать после кика
+  deadMove: 8,        // «мёртвый» не может уйти дальше этого
+  msgPerSec: 30,      // игра шлёт около 10 состояний в секунду
+  hitsPerSec: 10,
 };
 const blocked = new Map(); // pid -> время окончания
 
@@ -31,7 +34,13 @@ function checkState(a, d, now) {
   const dt = a.t ? Math.min((now - a.t) / 1000, 0.5) : 0;
   const fallen = a.t ? a.y - y : 0;
   a.t = now; a.y = y;
-  if (d.x) { a.air = 0; a.win = null; a.high = false; return null; }
+  // Смерть отключает проверки, только пока игрок лежит на месте
+  if (d.x) {
+    if (!a.dead) a.dead = { x, z };
+    if (Math.hypot(x - a.dead.x, z - a.dead.z) <= LIMITS.deadMove) {
+      a.air = 0; a.win = null; a.high = false; return null;
+    }
+  } else a.dead = null;
 
   // Флай: высоко над опорой и не падает. Падение со скалы сюда не попадает.
   const floating = !d.v && d.h > LIMITS.hoverHeight && fallen < 0.5 * dt;
@@ -62,6 +71,12 @@ function checkState(a, d, now) {
   return null;
 }
 
+// не больше n событий в секунду
+function allow(box, n, now) {
+  if (now - (box.t || 0) >= 1000) { box.t = now; box.n = 0; }
+  return ++box.n <= n;
+}
+
 const server = http.createServer((req, res) => {
   res.writeHead(200, { 'Content-Type': 'text/plain; charset=utf-8' });
   res.end('OK');
@@ -72,10 +87,9 @@ const fails = new Map(); // неудачные попытки входа в ад
 
 const send = (ws, obj) => { if (ws.readyState === 1) ws.send(JSON.stringify(obj)); };
 const reply = (ws, text, extra) => send(ws, { type: 'admin_msg', text, ...extra });
-const same = (a, b) => {
-  const h = s => crypto.createHash('sha256').update(s).digest();
-  return crypto.timingSafeEqual(h(a), h(b));
-};
+// код должен совпасть целиком, символ в символ
+const isAdminPass = p => typeof p === 'string' &&
+  crypto.timingSafeEqual(crypto.createHash('sha256').update(p).digest(), ADMIN_HASH);
 function broadcastRoomStatus(roomName) {
   const clients = rooms.get(roomName);
   if (!clients) return;
@@ -94,7 +108,7 @@ wss.on('connection', (ws, req) => {
   const url = new URL(req.url, `http://${req.headers.host || 'localhost'}`);
   const ip = String(req.headers['x-forwarded-for'] || req.socket.remoteAddress).split(',').pop().trim();
   let roomName = null;
-  const ac = {};
+  const ac = {}, rate = {}, hits = {};
 
   const leave = () => {
     const clients = rooms.get(roomName);
@@ -131,28 +145,31 @@ wss.on('connection', (ws, req) => {
         if (!ws.pid || bans.has(ws.pid) || ws.readyState !== 1) return;
         if (!d || !Array.isArray(d.p) || !d.p.every(Number.isFinite) || !Number.isFinite(d.h)) return;
         if (!ws.admin) {
-          const reason = checkState(ac, d, Date.now());
+          const now = Date.now();
+          if (!allow(rate, LIMITS.msgPerSec, now)) return; // флуд просто отбрасываем
+          const reason = checkState(ac, d, now);
           if (reason) {
-            blocked.set(ws.pid, Date.now() + LIMITS.blockTime);
+            blocked.set(ws.pid, now + LIMITS.blockTime);
             console.log(`anticheat: ${ws.nick} (${ws.pid}) ${reason}`);
             return antiKick(ws, reason);
           }
-          if (d.hit && !(d.hit.d >= 0 && d.hit.d <= 120)) delete d.hit; // невозможный урон
+          // невозможный урон, удары мёртвого и слишком частые удары
+          if (d.hit && (d.x || !(d.hit.d >= 0 && d.hit.d <= 120) || !allow(hits, LIMITS.hitsPerSec, now))) delete d.hit;
         }
         const out = JSON.stringify({ type: 'state', data: d });
         for (const c of rooms.get(roomName) || []) if (c !== ws && c.readyState === 1) c.send(out);
       } else if (msg.type === 'admin') {
         const f = fails.get(ip) || { n: 0, until: 0 };
         if (f.n >= 5 && Date.now() < f.until) return reply(ws, 'Слишком много попыток, подожди 10 минут');
-        if (ADMIN_PASSWORD && same(String(msg.pass || ''), ADMIN_PASSWORD)) {
+        if (isAdminPass(msg.pass)) {
           ws.admin = true;
           fails.delete(ip);
-          return reply(ws, 'Админка включена: /players, /ban ник, /unban ID', { admin: true });
+          return reply(ws, 'Админка включена. Напиши /help. Ещё: /players, /ban ник, /unban ID', { admin: true });
         }
         fails.set(ip, { n: (Date.now() < f.until ? f.n : 0) + 1, until: Date.now() + 600000 });
-        reply(ws, ADMIN_PASSWORD ? 'Неверный пароль' : 'На сервере не задан ADMIN_PASSWORD');
+        reply(ws, 'Неверный код');
       } else if (msg.type === 'players' || msg.type === 'ban' || msg.type === 'unban') {
-        if (!ws.admin) return reply(ws, 'Нет прав: сначала /admin пароль');
+        if (!ws.admin) return reply(ws, 'Нет прав: сначала /admin код');
         const all = [...wss.clients].filter(c => c.pid);
         if (msg.type === 'players') return reply(ws, all.map(c => `${c.nick} (${c.pid})`).join(', ') || 'Никого нет');
         const t = String(msg.target || '').trim();
