@@ -85,6 +85,48 @@ const sendWorld = (ws, w) => send(ws, {
 });
 setInterval(() => { if (dirty) { dirty = false; save('world.json', worlds); } }, 30000);
 
+// ---------- Инвентарь и крафт ----------
+// Рецепты берутся из блока catalog в HTML игры, который лежит рядом с server.js
+function loadCatalog() {
+  const files = fs.readdirSync(__dirname).filter(f => f.endsWith('.html')).sort();
+  for (const f of files.reverse()) {
+    const m = fs.readFileSync(`${__dirname}/${f}`, 'utf8').match(/<script type="application\/json" id="catalog">([\s\S]*?)<\/script>/);
+    if (m) { console.log('Каталог из ' + f); return JSON.parse(m[1]); }
+  }
+  console.log('ВНИМАНИЕ: нет HTML игры рядом с server.js, крафт не работает');
+  return {};
+}
+const CAT = loadCatalog();
+const invs = load('inv.json', {});
+let invDirty = false;
+setInterval(() => { if (invDirty) { invDirty = false; save('inv.json', invs); } }, 5000);
+const clean = slots => Array.from({ length: 30 }, (_, i) => {
+  const t = Array.isArray(slots) && slots[i];
+  if (!t || typeof t.id !== 'string' || !(t.n >= 1)) return null;
+  return { ...t, n: Math.min(Math.floor(t.n), CAT[t.id]?.max || 1000) };
+});
+function craft(inv, id) {
+  const r = Object.hasOwn(CAT, id) && CAT[id];
+  if (!r) return false;
+  const slots = inv.slots.map(t => t && { ...t });
+  for (const [k, need] of Object.entries(r.cost)) {
+    let n = need;
+    for (let i = 29; i >= 0 && n > 0; i--) {
+      const t = slots[i];
+      if (t?.id !== k) continue;
+      const q = Math.min(n, t.n); t.n -= q; n -= q;
+      if (!t.n) slots[i] = null;
+    }
+    if (n > 0) return false;
+  }
+  let n = r.n;
+  for (const t of slots) if (t?.id === id && n > 0) { const q = Math.min(n, r.max - t.n); t.n += q; n -= q; }
+  for (let i = 0; i < 30 && n > 0; i++) if (!slots[i]) { const q = Math.min(n, r.max); slots[i] = { id, n: q }; n -= q; }
+  if (n > 0) return false;
+  inv.slots = slots;
+  return true;
+}
+
 // ---------- Защита от дюпа в сундуках и печках ----------
 const locks = new Map(); // комната:ключ -> { ws, at }
 function guardStorage(ws, room, d, now) {
@@ -195,6 +237,14 @@ wss.on('connection', (ws, req) => {
         ws.pid = pid;
         ws.nick = String(msg.name || '').trim().slice(0, 15);
         sendWorld(ws, worldOf(roomName + '|' + seed));
+        ws.invKey = `${roomName}|${seed}|${pid}`;
+        send(ws, { type: 'inv', ...invs[ws.invKey] });
+      } else if ((msg.type === 'inv' || msg.type === 'craft') && ws.pid && ws.invKey) {
+        if (!allow(ws.invRate || (ws.invRate = {}), 20, now)) return;
+        const inv = { slots: clean(msg.slots), worn: msg.worn && typeof msg.worn === 'object' ? msg.worn : {} };
+        const ok = msg.type === 'craft' && craft(inv, msg.id);
+        invs[ws.invKey] = inv; invDirty = true;
+        if (msg.type === 'craft') send(ws, { type: 'inv', ...inv, crafted: ok });
       } else if (msg.type === 'state') {
         const d = msg.data;
         if (!ws.pid || bans.has(ws.pid) || ws.readyState !== 1) return;
